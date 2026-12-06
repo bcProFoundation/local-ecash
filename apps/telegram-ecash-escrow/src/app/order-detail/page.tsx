@@ -7,7 +7,7 @@ import MobileLayout from '@/src/components/layout/MobileLayout';
 import QRCode from '@/src/components/QRcode/QRcode';
 import TelegramButton from '@/src/components/TelegramButton/TelegramButton';
 import TickerHeader from '@/src/components/TickerHeader/TickerHeader';
-import { OfferCategory, securityDepositPercentage } from '@/src/store/constants';
+import { securityDepositPercentage } from '@/src/store/constants';
 import { SettingContext } from '@/src/store/context/settingProvider';
 import { UtxoContext } from '@/src/store/context/utxoProvider';
 import { buildReleaseTx, buildReturnFeeTx, buildReturnTx, sellerBuildDepositTx } from '@/src/store/escrow';
@@ -28,9 +28,10 @@ import {
   hexDecode,
   hexEncode,
   hexToUint8Array,
+  isExternalGoodsServicesOrder,
   showPriceInfo
 } from '@/src/store/util';
-import { COIN, coinInfo, PAYMENT_METHOD } from '@bcpros/lixi-models';
+import { COIN, coinInfo } from '@bcpros/lixi-models';
 import {
   DisputeStatus,
   EscrowOrderAction,
@@ -142,59 +143,37 @@ const OrderDetail = () => {
     useAllowOfferTakerChatMutation,
     useMarkAsPaidOrderMutation
   } = escrowOrderApi;
-  const { currentData, isError, isSuccess } = useEscrowOrderQuery({ id: id! }, { skip: !id || !token });
+  const [orderPollMs, setOrderPollMs] = useState(0);
+  const { currentData, isError, isSuccess, refetch } = useEscrowOrderQuery(
+    { id: id! },
+    {
+      skip: !id || !token,
+      pollingInterval: orderPollMs
+    }
+  );
   const [updateOrderTrigger] = useUpdateEscrowOrderStatusMutation();
   const [updateEscrowOrderSignatoryTrigger] = useUpdateEscrowOrderSignatoryMutation();
   const [markAsPaidOrderTrigger] = useMarkAsPaidOrderMutation();
   const [allowOfferTakerChatTrigger] = useAllowOfferTakerChatMutation();
 
   const isBuyOffer = currentData?.escrowOrder?.escrowOffer?.type === OfferType.Buy;
+  const goodsOfferCategory = (currentData?.escrowOrder?.escrowOffer as { offerCategory?: string | null } | undefined)
+    ?.offerCategory;
+  const isExternalPaymentOrder = isExternalGoodsServicesOrder(
+    currentData?.escrowOrder?.paymentMethod?.id,
+    currentData?.escrowOrder?.buyerDepositTx,
+    goodsOfferCategory,
+    currentData?.escrowOrder?.escrowOffer?.coinPayment
+  );
 
-  /**
-   * Determines if this order uses external payment flow (seller escrows collateral)
-   * vs direct payment flow (buyer deposits directly).
-   *
-   * PAYMENT FLOW TYPES:
-   * 1. EXTERNAL PAYMENT (seller escrows collateral):
-   *    - Legacy G&S offers (paymentMethodId = 5): Seller escrows XEC as collateral
-   *    - G&S category + Bank Transfer (paymentMethodId = 2): Buyer pays externally
-   *    - G&S category + Payment App (paymentMethodId = 3): Buyer pays via app
-   *    - G&S category + Crypto non-XEC (paymentMethodId = 4, coinPayment != 'XEC'): Buyer pays with other crypto
-   *    UI: Shows "Seller Collateral Escrowed" and "Confirm Receipt" button for buyer
-   *    Buyer action: Confirm receipt to release collateral
-   *
-   * 2. DIRECT PAYMENT (buyer deposits XEC):
-   *    - G&S category + Crypto XEC (paymentMethodId = 4, coinPayment = 'XEC'): Direct XEC payment
-   *    UI: Shows standard order details without external payment messaging
-   *    Buyer action: Uses standard release/return flows
-   */
-  const isExternalPaymentOrder = useMemo(() => {
-    const hasGoodsServicesCategory =
-      (currentData?.escrowOrder?.escrowOffer as { offerCategory?: string })?.offerCategory ===
-      OfferCategory.GOODS_SERVICES;
-    const paymentMethodId = currentData?.escrowOrder?.paymentMethod?.id;
-    // Default missing coinPayment to 'XEC' to match behavior elsewhere
-    // This ensures G&S + CRYPTO with no coinPayment is treated as direct XEC payment (not external)
-    const coinPayment = (currentData?.escrowOrder?.escrowOffer?.coinPayment || 'XEC').toUpperCase();
-
-    // Case 1: Legacy G&S offers (paymentMethodId = 5) are treated as external payment
-    if (paymentMethodId === PAYMENT_METHOD.GOODS_SERVICES) {
-      return true;
-    }
-
-    // Case 2: Not a G&S category offer = not external payment (standard XEC trading)
-    if (!hasGoodsServicesCategory) {
-      return false;
-    }
-
-    // Case 3: G&S category with Crypto (XEC) = direct XEC payment, NOT external
-    if (paymentMethodId === PAYMENT_METHOD.CRYPTO && coinPayment === 'XEC') {
-      return false;
-    }
-
-    // Case 4: All other G&S category offers = external payment
-    return true;
-  }, [currentData?.escrowOrder]);
+  useEffect(() => {
+    const shouldPoll =
+      isExternalPaymentOrder &&
+      currentData?.escrowOrder?.escrowOrderStatus === EscrowOrderStatus.Escrow &&
+      !currentData?.escrowOrder?.returnSignatory &&
+      !currentData?.escrowOrder?.releaseSignatory;
+    setOrderPollMs(shouldPoll ? 8000 : 0);
+  }, [currentData?.escrowOrder, isExternalPaymentOrder]);
 
   useEffect(() => {
     if (
@@ -431,10 +410,6 @@ const OrderDetail = () => {
     setLoading(false);
   };
 
-  /**
-   * Handler for buyer to confirm receipt in external payment orders
-   * This releases the seller's collateral back to the seller
-   */
   const handleBuyerConfirmReceipt = async () => {
     setLoading(true);
 
@@ -454,24 +429,26 @@ const OrderDetail = () => {
       const buyerPk = fromHex(selectedWalletPath.publicKey as string);
       const buyerPkh = shaRmd160(buyerPk);
       const nonce = currentData?.escrowOrder.nonce as string;
-      // Use BUYER_RETURN action to sign (XEC goes back to seller)
       const buyerSignatory = SignOracleSignatory(buyerSk, ACTION.BUYER_RETURN, nonce);
+      const signatoryHex = hexEncode(buyerSignatory);
+      const buyerPkhHex = hexEncode(buyerPkh);
 
       await updateEscrowOrderSignatoryTrigger({
         input: {
           orderId: id!,
-          // Note: EscrowOrderAction.BuyerConfirmReceipt is the correct enum value
-          // Using string literal here for compatibility until types are regenerated
-          action: 'BUYER_CONFIRM_RECEIPT' as unknown as EscrowOrderAction,
-          signatory: hexEncode(buyerSignatory),
-          signatoryOwnerHash160: hexEncode(buyerPkh)
+          action: 'BUYER_CONFIRM_RECEIPT' as EscrowOrderAction,
+          signatory: signatoryHex,
+          signatoryOwnerHash160: buyerPkhHex,
+          signatoryOwnerFeeHash160: buyerPkhHex
         }
       }).unwrap();
+
+      await refetch();
 
       dispatch(
         showToast('success', {
           message: 'success',
-          description: 'Receipt confirmed! Seller collateral released.'
+          description: 'Receipt confirmed. The seller can claim the collateral.'
         })
       );
     } catch (e) {
@@ -1062,7 +1039,11 @@ const OrderDetail = () => {
             <Typography variant="body1" color="error" align="center" component={'div'}>
               {enoughSellerFunds ? (
                 <React.Fragment>
-                  {isBuyOffer ? (
+                  {isExternalPaymentOrder ? (
+                    safeComponent(
+                      'Escrow XEC as collateral for this goods or services order. It is returned to you after the buyer confirms receipt. Do not deliver until this order is escrowed.'
+                    )
+                  ) : isBuyOffer ? (
                     <div>
                       {telegramButton()}
                       <p>
@@ -1113,7 +1094,9 @@ const OrderDetail = () => {
                 Pending Escrow!
               </Typography>
               {safeComponent(
-                ' Once the order is escrowed, the status will turn green with a closed safe icon. Do not send money or goods until the order is escrowed, or you risk losing money.'
+                isExternalPaymentOrder
+                  ? 'Do not pay the seller until their collateral is escrowed. After you receive the goods or services, confirm receipt so the collateral returns to them.'
+                  : ' Once the order is escrowed, the status will turn green with a closed safe icon. Do not send money or goods until the order is escrowed, or you risk losing money.'
               )}
             </React.Fragment>
           );
@@ -1253,30 +1236,67 @@ const OrderDetail = () => {
         }
 
         // Default escrow state
-        if (isSeller) {
-          // For external payment, seller sees different message (they deposited as collateral)
-          if (isExternalPaymentOrder) {
-            state.statusComponent = (
-              <Typography variant="body1" color="warning.main" align="center">
-                Your XEC collateral is held in escrow. The buyer will confirm receipt after you deliver the
-                goods/services. Your collateral will be released back to you upon confirmation.
+        if (isSeller && isExternalPaymentOrder) {
+          state.statusComponent = (
+            <Typography variant="body1" color="warning.main" align="center">
+              Your XEC collateral is held in escrow. It is returned to you after the buyer confirms receipt of the goods
+              or services.
+            </Typography>
+          );
+          state.actionButtons = (
+            <div className="group-button-wrap">
+              <Button color="warning" variant="contained" disabled={loading} onClick={() => handleCreateDispute()}>
+                Dispute
+              </Button>
+            </div>
+          );
+        } else if (isSeller) {
+          state.statusComponent = (
+            <Typography variant="body1" color="error" align="center">
+              Only release the escrowed funds once you have confirmed that the buyer has completed the payment or
+              goods/services.
+            </Typography>
+          );
+          state.actionButtons = (
+            <div className="group-button-wrap">
+              <Button color="warning" variant="contained" disabled={loading} onClick={() => handleCreateDispute()}>
+                Dispute
+              </Button>
+              <Button color="success" variant="contained" onClick={() => setOpenReleaseModal(true)} disabled={loading}>
+                Release
+              </Button>
+            </div>
+          );
+        } else if (isExternalPaymentOrder) {
+          state.statusColor = '#66bb6a';
+          state.statusComponent = (
+            <React.Fragment>
+              <Typography variant="body1" color="#66bb6a" align="center">
+                Seller collateral escrowed
               </Typography>
-            );
-            state.actionButtons = (
-              <div className="group-button-wrap">
-                <Button color="warning" variant="contained" disabled={loading} onClick={() => handleCreateDispute()}>
-                  Dispute
-                </Button>
-              </div>
-            );
-          } else {
-            state.statusComponent = (
-              <Typography variant="body1" color="error" align="center">
-                Only release the escrowed funds once you have confirmed that the buyer has completed the payment or
-                goods/services.
+              <Stack
+                direction="row"
+                spacing={0}
+                justifyContent="center"
+                color="white"
+                alignItems="center"
+                margin="20px"
+              >
+                <Image width={50} height={50} src="/safebox-close.svg" alt="" />
+                <CheckIcon color="success" style={{ fontSize: '50px' }} />
+              </Stack>
+              <Typography variant="body1" color="#66bb6a" align="center">
+                {`${currentData.escrowOrder.amount} XEC is locked as the seller's collateral.`}
               </Typography>
-            );
-            state.actionButtons = (
+              <Typography variant="body2" align="center">
+                Pay the seller outside escrow. After you receive the goods or services, confirm receipt to return the
+                collateral.
+              </Typography>
+            </React.Fragment>
+          );
+          state.actionButtons = (
+            <div>
+              {telegramButton('Chat with seller for payment details')}
               <div className="group-button-wrap">
                 <Button color="warning" variant="contained" disabled={loading} onClick={() => handleCreateDispute()}>
                   Dispute
@@ -1284,114 +1304,66 @@ const OrderDetail = () => {
                 <Button
                   color="success"
                   variant="contained"
-                  onClick={() => setOpenReleaseModal(true)}
                   disabled={loading}
+                  onClick={() => handleBuyerConfirmReceipt()}
                 >
-                  Release
+                  Confirm receipt
                 </Button>
               </div>
-            );
-          }
+            </div>
+          );
         } else {
           state.statusColor = '#66bb6a';
-
-          // For external payment, buyer sees different message and actions
-          if (isExternalPaymentOrder) {
-            state.statusComponent = (
-              <React.Fragment>
-                <Typography variant="body1" color="#66bb6a" align="center">
-                  Seller Collateral Escrowed!
-                </Typography>
-                <Stack
-                  direction="row"
-                  spacing={0}
-                  justifyContent="center"
-                  color="white"
-                  alignItems="center"
-                  margin="20px"
-                >
-                  <Image width={50} height={50} src="/safebox-close.svg" alt="" />
-                  <CheckIcon color="success" style={{ fontSize: '50px' }} />
-                </Stack>
-                <Typography variant="body1" color="#66bb6a" align="center">
-                  {`${currentData.escrowOrder.amount} XEC has been locked as seller's collateral.`}
-                </Typography>
-                <Typography variant="body2" color="text.secondary" align="center" sx={{ mt: 1 }}>
-                  Pay the seller externally for the goods/services. Once you receive them, click "Confirm Receipt" to
-                  release the collateral back to the seller.
-                </Typography>
-              </React.Fragment>
-            );
-            state.actionButtons = (
-              <div>
-                {telegramButton('Chat with seller for payment details')}
-                <div className="group-button-wrap">
-                  <Button color="warning" variant="contained" disabled={loading} onClick={() => handleCreateDispute()}>
+          state.statusComponent = (
+            <React.Fragment>
+              <Typography variant="body1" color="#66bb6a" align="center">
+                Successfully Escrowed!
+              </Typography>
+              <Stack
+                direction="row"
+                spacing={0}
+                justifyContent="center"
+                color="white"
+                alignItems="center"
+                margin="20px"
+              >
+                <Image width={50} height={50} src="/safebox-close.svg" alt="" />
+                <CheckIcon color="success" style={{ fontSize: '50px' }} />
+              </Stack>
+              <Typography variant="body1" color="#66bb6a" align="center">
+                {`${currentData.escrowOrder.amount} XEC has been safely locked. You are now safe to send payments or goods to settle the order.`}
+              </Typography>
+            </React.Fragment>
+          );
+          state.actionButtons = (
+            <div>
+              {telegramButton('Chat with seller for payment details')}
+              <div className="group-button-wrap">
+                {currentData.escrowOrder?.markAsPaid ? (
+                  <Button
+                    color="warning"
+                    variant="contained"
+                    disabled={loading || isDisabled}
+                    onClick={() => handleCreateDispute()}
+                  >
                     Dispute
                   </Button>
-                  <Button
-                    color="success"
-                    variant="contained"
-                    disabled={loading}
-                    onClick={() => handleBuyerConfirmReceipt()}
-                  >
-                    Confirm Receipt
+                ) : (
+                  <Button color="success" variant="contained" disabled={loading} onClick={() => handleMarkAsPaid()}>
+                    Mark as paid
                   </Button>
-                </div>
-              </div>
-            );
-          } else {
-            state.statusComponent = (
-              <React.Fragment>
-                <Typography variant="body1" color="#66bb6a" align="center">
-                  Successfully Escrowed!
-                </Typography>
-                <Stack
-                  direction="row"
-                  spacing={0}
-                  justifyContent="center"
-                  color="white"
-                  alignItems="center"
-                  margin="20px"
+                )}
+                <Button
+                  style={{ backgroundColor: '#a41208' }}
+                  variant="contained"
+                  onClick={() => setOpenCancelModal(true)}
+                  disabled={loading}
                 >
-                  <Image width={50} height={50} src="/safebox-close.svg" alt="" />
-                  <CheckIcon color="success" style={{ fontSize: '50px' }} />
-                </Stack>
-                <Typography variant="body1" color="#66bb6a" align="center">
-                  {`${currentData.escrowOrder.amount} XEC has been safely locked. You are now safe to send payments or goods to settle the order.`}
-                </Typography>
-              </React.Fragment>
-            );
-            state.actionButtons = (
-              <div>
-                {telegramButton('Chat with seller for payment details')}
-                <div className="group-button-wrap">
-                  {currentData.escrowOrder?.markAsPaid ? (
-                    <Button
-                      color="warning"
-                      variant="contained"
-                      disabled={loading || isDisabled}
-                      onClick={() => handleCreateDispute()}
-                    >
-                      Dispute
-                    </Button>
-                  ) : (
-                    <Button color="success" variant="contained" disabled={loading} onClick={() => handleMarkAsPaid()}>
-                      Mark as paid
-                    </Button>
-                  )}
-                  <Button
-                    style={{ backgroundColor: '#a41208' }}
-                    variant="contained"
-                    onClick={() => setOpenCancelModal(true)}
-                    disabled={loading}
-                  >
-                    Cancel
-                  </Button>
-                </div>
+                  Cancel
+                </Button>
               </div>
-            );
-          }
+            </div>
+          );
         }
         break;
 

@@ -5,13 +5,18 @@ import {
   COIN_USD_STABLECOIN_TICKER,
   DEFAULT_TICKER_GOODS_SERVICES,
   LIST_COIN,
-  LIST_TICKER_GOODS_SERVICES,
-  LIST_USD_STABLECOIN,
-  OfferCategory
+  LIST_TICKER_GOODS_SERVICES
 } from '@/src/store/constants';
 import { LIST_PAYMENT_APP } from '@/src/store/constants/list-payment-app';
 import { SettingContext } from '@/src/store/context/settingProvider';
-import { formatNumber, getNumberFromFormatNumber } from '@/src/store/util';
+import { OFFER_CATEGORY } from '@/src/store/goodsServices';
+import {
+  formatNumber,
+  formatPriceByType,
+  getNumberFromFormatNumber,
+  parseLocalizedAmount,
+  sanitizeAmountDraft
+} from '@/src/store/util';
 import renderTextWithLinks from '@/src/utils/linkHelpers';
 import {
   COIN,
@@ -68,7 +73,7 @@ import {
 } from '@mui/material';
 import { styled } from '@mui/material/styles';
 import { TransitionProps } from '@mui/material/transitions';
-import React, { useContext, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useContext, useEffect, useRef, useState } from 'react';
 import { Controller, useForm } from 'react-hook-form';
 import { NumericFormat } from 'react-number-format';
 import FilterListLocationModal from '../FilterList/FilterListLocationModal';
@@ -110,6 +115,14 @@ const StyledDialog = styled(Dialog)(({ theme }) => ({
     marginBottom: '4px'
   },
 
+  '.offer-note': {
+    fontSize: '14px',
+    fontWeight: 400,
+    lineHeight: 1.5,
+    marginTop: '16px',
+    marginBottom: '16px'
+  },
+
   '.container-step1': {
     '.type-btn-group': {
       paddingTop: '0',
@@ -129,10 +142,14 @@ const StyledDialog = styled(Dialog)(({ theme }) => ({
       },
       '.active': {
         color: '#fff'
-      },
-      '&:first-of-type': {
-        marginBottom: '16px'
       }
+    },
+    '.category-btn-group button': {
+      whiteSpace: 'nowrap',
+      textTransform: 'none',
+      fontSize: '15px',
+      lineHeight: 1.2,
+      padding: '8px 10px'
     }
   },
 
@@ -253,8 +270,6 @@ interface CreateOfferModalProps {
   offer?: OfferQueryItem;
   isEdit?: boolean;
   isFirstOffer?: boolean;
-  initialCurrency?: string | null; // Currency pre-selected from Shopping filter
-  initialOfferCategory?: 'XEC' | 'GOODS_SERVICES'; // Pre-select offer category
 }
 
 interface OfferFormValues {
@@ -269,7 +284,6 @@ interface OfferFormValues {
   priceCoinOthers: number | null;
   priceGoodsServices?: number | null;
   tickerPriceGoodsServices?: string | null;
-  offerCategory?: OfferCategory | null;
   percentage: number;
   note: string;
   country: Country | null;
@@ -289,7 +303,7 @@ const Transition = React.forwardRef(function Transition(
 
 // Main component
 const CreateOfferModal: React.FC<CreateOfferModalProps> = props => {
-  const { isEdit = false, offer, isFirstOffer = false, initialCurrency = null, initialOfferCategory } = props;
+  const { isEdit = false, offer, isFirstOffer = false } = props;
   const dispatch = useLixiSliceDispatch();
   const theme = useTheme();
   const fullScreen = useMediaQuery(theme.breakpoints.down('md'));
@@ -316,35 +330,14 @@ const CreateOfferModal: React.FC<CreateOfferModalProps> = props => {
   const [activeStep, setActiveStep] = useState(isEdit ? 2 : 1);
   const [coinCurrency, setCoinCurrency] = useState<string>(COIN.XEC);
   const [fixAmount, setFixAmount] = useState(1000);
-  // Default buy/sell based on context:
-  // - When editing, mirror the existing offer type.
-  // - For Goods & Services (e.g., Shopping page), default to Sell.
-  // - For XEC trading and other contexts, default to Buy (original behavior).
-  const [isBuyOffer, setIsBuyOffer] = useState(() => {
-    if (offer?.type) return offer.type === OfferType.Buy;
-    const isGoodsServicesContext =
-      initialOfferCategory === 'GOODS_SERVICES' ||
-      (offer as any)?.offerCategory === OfferCategory.GOODS_SERVICES ||
-      offer?.paymentMethods[0]?.paymentMethod.id === PAYMENT_METHOD.GOODS_SERVICES;
-    // For Goods & Services offers, users are typically selling items/services.
-    if (isGoodsServicesContext) return false; // Sell
-    // For XEC trading and other offers, preserve original default: Buy.
-    return true;
-  });
+  const [isBuyOffer, setIsBuyOffer] = useState(offer?.type ? offer?.type === OfferType.Buy : true);
+  const [offerCategory, setOfferCategory] = useState(
+    (offer as { offerCategory?: string | null } | undefined)?.offerCategory === OFFER_CATEGORY.GOODS_SERVICES ||
+      offer?.paymentMethods?.[0]?.paymentMethod?.id === PAYMENT_METHOD.GOODS_SERVICES
+      ? OFFER_CATEGORY.GOODS_SERVICES
+      : OFFER_CATEGORY.XEC_TRADING
+  );
   const [isHiddenOffer, setIsHiddenOffer] = useState(true);
-  // Offer category: 'XEC' for P2P trading, 'GOODS_SERVICES' for goods/services marketplace
-  // Check offerCategory first (new structure), then fallback to paymentMethodId=5 (legacy)
-  const [offerCategory, setOfferCategory] = useState<'XEC' | 'GOODS_SERVICES'>(() => {
-    // Use initialOfferCategory if provided
-    if (initialOfferCategory) return initialOfferCategory;
-    if ((offer as any)?.offerCategory === OfferCategory.GOODS_SERVICES) {
-      return 'GOODS_SERVICES';
-    }
-    if (offer?.paymentMethods[0]?.paymentMethod.id === PAYMENT_METHOD.GOODS_SERVICES) {
-      return 'GOODS_SERVICES';
-    }
-    return 'XEC';
-  });
 
   // Modal state
   const [openCountryList, setOpenCountryList] = useState(false);
@@ -374,12 +367,7 @@ const CreateOfferModal: React.FC<CreateOfferModalProps> = props => {
       coinOthers: offer?.coinOthers ?? '',
       priceCoinOthers: offer?.priceCoinOthers ?? null,
       priceGoodsServices: offer?.priceGoodsServices ?? null,
-      // Use initialCurrency if provided, otherwise use offer's currency or default
-      tickerPriceGoodsServices: initialCurrency || offer?.tickerPriceGoodsServices || DEFAULT_TICKER_GOODS_SERVICES,
-      offerCategory:
-        initialOfferCategory === 'GOODS_SERVICES'
-          ? OfferCategory.GOODS_SERVICES
-          : (offer as any)?.offerCategory ?? null,
+      tickerPriceGoodsServices: offer?.tickerPriceGoodsServices ?? DEFAULT_TICKER_GOODS_SERVICES,
       percentage: offer?.marginPercentage ?? 0,
       note: offer?.noteOffer ?? '',
       country: null,
@@ -394,97 +382,11 @@ const CreateOfferModal: React.FC<CreateOfferModalProps> = props => {
   const percentageValue = watch('percentage');
   const currencyValue = watch('currency');
   const coinValue = watch('coin');
-  const tickerPriceGoodsServicesValue = watch('tickerPriceGoodsServices');
-  const coinOthersValue = watch('coinOthers');
+  const tickerPriceGoodsServices = watch('tickerPriceGoodsServices');
 
-  // Check if this is a Goods & Services offer based on offerCategory
-  const isGoodService = offerCategory === 'GOODS_SERVICES';
-
-  // Compute available price tickers for Goods & Services based on initialCurrency
-  // - If fiat currency selected: only that currency (locked)
-  // - If crypto selected (except USD stablecoins & Others): that crypto + USD oracle
-  // - If USD stablecoin selected: only that stablecoin (no USD oracle)
-  // - If XEC or no currency selected: show default list (XEC, USD, VND)
-  const availablePriceTickers = useMemo(() => {
-    // 1. Try to use form values first (user selection)
-    const paymentMethodId = Number(option);
-
-    if (paymentMethodId === PAYMENT_METHOD.CRYPTO) {
-      const selectedCoinRaw = coinValue ? coinValue.split(':')[0] : null;
-
-      if (selectedCoinRaw) {
-        // Special Case: USD Stablecoin
-        if (selectedCoinRaw === COIN_USD_STABLECOIN_TICKER) {
-          // If sub-type selected (e.g. USDT), use it.
-          if (coinOthersValue) return [{ id: 1, name: coinOthersValue }];
-          // If not selected, show 'USD'? Or generic.
-          return [{ id: 1, name: 'USD' }];
-        }
-
-        // Special Case: Others
-        if (selectedCoinRaw === COIN_OTHERS) {
-          if (coinOthersValue) return [{ id: 1, name: coinOthersValue }];
-          return [{ id: 1, name: 'Others' }];
-        }
-
-        // Regular Crypto: Coin + USD
-        return [
-          { id: 1, name: selectedCoinRaw },
-          { id: 2, name: 'USD' }
-        ];
-      }
-    } else if (paymentMethodId !== 0 && paymentMethodId !== PAYMENT_METHOD.GOODS_SERVICES) {
-      // Fiat methods
-      const selectedCurrencyRaw = currencyValue ? currencyValue.split(':')[0] : null;
-      if (selectedCurrencyRaw) {
-        return [{ id: 1, name: selectedCurrencyRaw }];
-      }
-    }
-
-    if (!initialCurrency) {
-      // No initial currency - show default list
-      return LIST_TICKER_GOODS_SERVICES;
-    }
-
-    // Check if it's a fiat currency
-    const isFiat = LIST_CURRENCIES_USED.some(c => c.code === initialCurrency);
-    if (isFiat) {
-      // Fiat currency - only that currency
-      return [{ id: 1, name: initialCurrency }];
-    }
-
-    // Check if it's a USD stablecoin
-    const isUSDStablecoin = LIST_USD_STABLECOIN.some(c => c.name === initialCurrency);
-    if (isUSDStablecoin) {
-      // USD stablecoin - only that stablecoin, no USD oracle
-      return [{ id: 1, name: initialCurrency }];
-    }
-
-    // Check if it's "Others" (COIN_OTHERS)
-    if (initialCurrency === COIN_OTHERS) {
-      // Others - only that option, no USD oracle
-      return [{ id: 1, name: initialCurrency }];
-    }
-
-    // It's a crypto (XEC, BTC, etc.) - show crypto + USD oracle option
-    return [
-      { id: 1, name: initialCurrency },
-      { id: 2, name: 'USD' }
-    ];
-  }, [option, coinValue, currencyValue, coinOthersValue, initialCurrency]);
-
-  // Effect to ensure ticker price matches available options
-  useEffect(() => {
-    if (isGoodService && availablePriceTickers.length > 0) {
-      const currentTicker = getValues('tickerPriceGoodsServices');
-      // Check if current ticker is valid in the new list
-      const isValid = availablePriceTickers.some(t => t.name === currentTicker);
-
-      if (!isValid) {
-        setValue('tickerPriceGoodsServices', availablePriceTickers[0].name);
-      }
-    }
-  }, [availablePriceTickers, isGoodService, getValues, setValue]);
+  const isGoodService = offerCategory === OFFER_CATEGORY.GOODS_SERVICES || option === PAYMENT_METHOD.GOODS_SERVICES;
+  const selectedCoin = (coinValue?.split(':')[0] ?? '').toUpperCase();
+  const isGoodsPaidInXec = isGoodService && option === PAYMENT_METHOD.CRYPTO && selectedCoin === COIN.XEC;
 
   // Use shared renderTextWithLinks utility imported above
 
@@ -502,8 +404,8 @@ const CreateOfferModal: React.FC<CreateOfferModalProps> = props => {
     }, second * 1000);
   };
 
-  // Helper function to check if margin should be shown (hide for Goods & Services offers)
-  const showMarginComponent = () => offerCategory !== 'GOODS_SERVICES';
+  // Helper function to check if margin should be shown
+  const showMarginComponent = () => !isGoodService;
 
   // Handler for creating/updating offers
   const handleCreateOffer = async (data: OfferFormValues, isHidden: boolean) => {
@@ -519,13 +421,12 @@ const CreateOfferModal: React.FC<CreateOfferModalProps> = props => {
         coinPayment: data?.coin ? data.coin.split(':')[0] : null,
         coinOthers: data?.coinOthers ? data.coinOthers : null,
         priceCoinOthers: data?.priceCoinOthers
-          ? getNumberFromFormatNumber(data.priceCoinOthers as unknown as string)
+          ? parseLocalizedAmount(data.priceCoinOthers as unknown as string, 'USD')
           : 0,
         priceGoodsServices: data?.priceGoodsServices
-          ? getNumberFromFormatNumber(data.priceGoodsServices as unknown as string)
+          ? parseLocalizedAmount(data.priceGoodsServices as unknown as string, data?.tickerPriceGoodsServices)
           : 0,
         tickerPriceGoodsServices: data?.tickerPriceGoodsServices ? data.tickerPriceGoodsServices : null,
-        offerCategory: data?.offerCategory ?? null,
         localCurrency: data?.currency ? data.currency.split(':')[0] : null,
         paymentApp: data?.paymentApp ? data.paymentApp : null,
         marginPercentage: Number(data?.percentage ?? 0),
@@ -540,10 +441,13 @@ const CreateOfferModal: React.FC<CreateOfferModalProps> = props => {
         input.locationId = null;
       }
 
-      // For Goods & Services offers, clear coin-related fields
-      if (offerCategory === 'GOODS_SERVICES') {
+      if (isGoodService) {
         input.priceCoinOthers = 0;
         input.coinOthers = null;
+        input.marginPercentage = 0;
+      } else {
+        input.priceGoodsServices = 0;
+        input.tickerPriceGoodsServices = null;
       }
       if (isEdit) {
         const inputUpdateOffer: UpdateOfferInput = {
@@ -552,8 +456,11 @@ const CreateOfferModal: React.FC<CreateOfferModalProps> = props => {
           noteOffer: data.note,
           orderLimitMin: minNum,
           orderLimitMax: maxNum,
-          priceCoinOthers: getNumberFromFormatNumber(data.priceCoinOthers as unknown as string),
-          priceGoodsServices: getNumberFromFormatNumber(data.priceGoodsServices as unknown as string),
+          priceCoinOthers: parseLocalizedAmount(data.priceCoinOthers as unknown as string, 'USD'),
+          priceGoodsServices: parseLocalizedAmount(
+            data.priceGoodsServices as unknown as string,
+            data?.tickerPriceGoodsServices
+          ),
           id: offer?.postId
         };
         await updateOfferTrigger({ input: inputUpdateOffer }).unwrap();
@@ -565,12 +472,13 @@ const CreateOfferModal: React.FC<CreateOfferModalProps> = props => {
         );
         handleCloseModalWithDelay();
       } else {
-        const inputCreateOffer: CreateOfferInput = {
+        const inputCreateOffer = {
           ...input,
+          offerCategory: isGoodService ? OFFER_CATEGORY.GOODS_SERVICES : OFFER_CATEGORY.XEC_TRADING,
           price: '',
           coin: Coin.Xec,
           type: isBuyOffer ? OfferType.Buy : OfferType.Sell
-        };
+        } as CreateOfferInput;
         await createOfferTrigger({ input: inputCreateOffer }).unwrap();
         dispatch(
           showToast('success', {
@@ -611,11 +519,9 @@ const CreateOfferModal: React.FC<CreateOfferModalProps> = props => {
 
   // Helper function for offer note placeholder text
   const getPlaceholderOfferNote = (): string => {
-    // For Goods & Services offers, show specific placeholder
-    if (offerCategory === 'GOODS_SERVICES') {
-      return 'A public note attached to your offer. For example: "Exchanging XEC for a logo design. Send your proposal along with a proposed price."';
+    if (isGoodService) {
+      return 'A public note attached to your offer. For example: "Logo design, delivered in 3 days. Paid by bank transfer."';
     }
-
     switch (option) {
       case PAYMENT_METHOD.CASH_IN_PERSON:
         return 'A public note attached to your offer. For example: "Exchanging XEC to cash, only meeting in public places at daytime!"';
@@ -624,6 +530,8 @@ const CreateOfferModal: React.FC<CreateOfferModalProps> = props => {
         return 'A public note attached to your offer. For example: "Bank transfer in Vietnam only. Available from 9AM to 5PM workdays."';
       case PAYMENT_METHOD.CRYPTO:
         return 'A public note attached to your offer. For example: "Accepting USDT on TRX and ETH network."';
+      case PAYMENT_METHOD.GOODS_SERVICES:
+        return 'A public note attached to your offer. For example: "Exchanging XEC for a logo design. Send your proposal along with a proposed price.';
       default:
         return 'Input offer note';
     }
@@ -657,7 +565,7 @@ const CreateOfferModal: React.FC<CreateOfferModalProps> = props => {
             // Only set detected currency when the user hasn't selected Goods & Services
             // to avoid overriding the 'Unit' display for goods/services offers.
             const currentOption = Number(getValues('option'));
-            if (currentOption !== PAYMENT_METHOD.GOODS_SERVICES) {
+            if (currentOption !== PAYMENT_METHOD.GOODS_SERVICES && offerCategory !== OFFER_CATEGORY.GOODS_SERVICES) {
               setValue('currency', `${currencyDetected?.code}:${currencyDetected?.fixAmount}`);
             }
           }
@@ -676,8 +584,8 @@ const CreateOfferModal: React.FC<CreateOfferModalProps> = props => {
 
   // Effect to update coinCurrency when related form values change
   useEffect(() => {
-    // If this is a Goods & Services offer, show the unit label
-    if (offerCategory === 'GOODS_SERVICES') {
+    // If the user selected Goods & Services payment method, show the unit label
+    if (isGoodService) {
       setCoinCurrency(GOODS_SERVICES_UNIT);
       return;
     }
@@ -686,7 +594,7 @@ const CreateOfferModal: React.FC<CreateOfferModalProps> = props => {
     const coin = coinValue?.split(':')[0];
 
     setCoinCurrency(currency ?? (coin?.includes(COIN_OTHERS) ? getValues('coinOthers') : coin) ?? GOODS_SERVICES_UNIT);
-  }, [currencyValue, coinValue, getValues('coinOthers'), offerCategory]);
+  }, [currencyValue, coinValue, getValues('coinOthers'), option, isGoodService]);
 
   // Effect to load payment methods and countries on component mount
   useEffect(() => {
@@ -776,41 +684,36 @@ const CreateOfferModal: React.FC<CreateOfferModalProps> = props => {
     </Grid>
   );
 
-  // Step 1: Basic settings (type, payment method)
+  // Step 1: listing type first, then buy or sell, then payment method
   const Step1Content = () => (
     <div className="container-step1">
       <Grid container spacing={2}>
-        {/* Offer Category Selector */}
-        <Grid item xs={12} className="type-btn-group">
+        {/* Offer category. Choose what is being listed before buy or sell. */}
+        <Grid item xs={12} className="type-btn-group category-btn-group">
           <Button
-            className={`type-buy-btn ${offerCategory === 'XEC' ? 'active' : 'inactive'}`}
+            className={`type-buy-btn ${offerCategory === OFFER_CATEGORY.XEC_TRADING ? 'active' : 'inactive'}`}
             variant="contained"
-            color="primary"
             onClick={() => {
-              setOfferCategory('XEC');
-              setValue('option', '');
-              setValue('percentage', 0);
-              // Clear offerCategory for XEC offers (null = XEC_TRADING)
-              setValue('offerCategory', null);
+              setOfferCategory(OFFER_CATEGORY.XEC_TRADING);
+              if (Number(getValues('option')) === PAYMENT_METHOD.GOODS_SERVICES) {
+                setValue('option', '');
+              }
             }}
-            disabled={isEdit}
           >
-            XEC Trading
+            Trade XEC
           </Button>
           <Button
-            className={`type-sell-btn ${offerCategory === 'GOODS_SERVICES' ? 'active' : 'inactive'}`}
+            className={`type-sell-btn ${offerCategory === OFFER_CATEGORY.GOODS_SERVICES ? 'active' : 'inactive'}`}
             variant="contained"
-            color="secondary"
             onClick={() => {
-              setOfferCategory('GOODS_SERVICES');
-              setValue('option', '');
+              setOfferCategory(OFFER_CATEGORY.GOODS_SERVICES);
               setValue('percentage', 0);
-              // Set offerCategory to mark as Goods/Services offer
-              setValue('offerCategory', OfferCategory.GOODS_SERVICES);
+              if (Number(getValues('option')) === PAYMENT_METHOD.GOODS_SERVICES) {
+                setValue('option', '');
+              }
             }}
-            disabled={isEdit}
           >
-            Goods & Services
+            Goods
           </Button>
         </Grid>
 
@@ -836,21 +739,25 @@ const CreateOfferModal: React.FC<CreateOfferModalProps> = props => {
 
         {/* Description */}
         <Grid item xs={12}>
-          <Typography fontStyle={'italic'} className="heading" variant="body2">
-            {offerCategory === 'GOODS_SERVICES'
-              ? isBuyOffer
-                ? 'You are buying Goods / Services. Your offer will be listed for users who want to SELL Goods / Services.'
-                : 'You are selling Goods / Services. Your offer will be listed for users who want to BUY Goods / Services.'
+          <Typography className="offer-note" fontStyle={'italic'} variant="body2">
+            {isGoodService
+              ? isGoodsPaidInXec
+                ? isBuyOffer
+                  ? 'You are buying goods or services and paying in XEC through escrow.'
+                  : 'You are selling goods or services. The buyer pays you in XEC through escrow.'
+                : isBuyOffer
+                  ? 'You are buying goods or services. You pay the seller with the method below. If that is not XEC, the seller locks XEC as collateral until you confirm receipt.'
+                  : 'You are selling goods or services. The buyer pays with the method below. If that is not XEC, you lock XEC as collateral until they confirm receipt.'
               : isBuyOffer
                 ? 'You are buying XEC. Your offer will be listed for users who want to SELL XEC.'
                 : 'You are selling XEC. Your offer will be listed for users who want to BUY XEC.'}
           </Typography>
         </Grid>
 
-        {/* Payment method - Show for both categories, exclude Goods & Services option */}
+        {/* Payment method */}
         <Grid item xs={12}>
           <Typography variant="body2" className="label">
-            Payment method
+            {isGoodService ? 'How the buyer pays' : 'Payment method'}
           </Typography>
           <Controller
             name="option"
@@ -866,13 +773,19 @@ const CreateOfferModal: React.FC<CreateOfferModalProps> = props => {
                 style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', columnGap: '16px' }}
                 value={value}
                 onChange={e => {
+                  if (e.target.value === '5') {
+                    setValue('percentage', 0);
+                    setValue('coin', null);
+                    setValue('currency', null);
+                    setValue('coinOthers', null);
+                  }
                   onChange(e);
                 }}
                 onBlur={onBlur}
                 ref={ref}
               >
                 {paymentMethods
-                  .filter(item => item.id !== PAYMENT_METHOD.GOODS_SERVICES)
+                  .filter(item => item.id !== PAYMENT_METHOD.GOODS_SERVICES && item.id !== PAYMENT_METHOD.FIAT_CURRENCY)
                   .map(item => (
                     <div key={item.id}>
                       <FormControlLabel
@@ -1024,9 +937,8 @@ const CreateOfferModal: React.FC<CreateOfferModalProps> = props => {
                     >
                       <option aria-label="None" value="" />
                       {LIST_COIN.map(item => {
-                        // For XEC Trading, hide XEC (since we're trading XEC for other currencies)
-                        // For Goods & Services, show XEC (users can accept XEC as payment)
-                        if (item.ticker === 'XEC' && offerCategory !== 'GOODS_SERVICES') return null;
+                        // Trading XEC for another coin omits XEC. A goods offer can still be paid in XEC.
+                        if (item.ticker === 'XEC' && !isGoodService) return null;
                         return (
                           <option key={item.ticker} value={`${item.ticker}:${item.fixAmount}`}>
                             {item.name} {item.isDisplayTicker && `(${item.ticker})`}
@@ -1088,27 +1000,23 @@ const CreateOfferModal: React.FC<CreateOfferModalProps> = props => {
                       }
                     }}
                     render={({ field: { onChange, onBlur, value, name, ref } }) => (
-                      <FormControl style={{ width: '35%' }}>
-                        <NumericFormat
-                          allowLeadingZeros={false}
-                          allowNegative={false}
-                          thousandSeparator={true}
-                          decimalScale={8}
-                          customInput={TextField}
-                          onChange={onChange}
+                      <FormControl fullWidth>
+                        <TextField
+                          onChange={event => onChange(sanitizeAmountDraft(event.target.value))}
                           onBlur={onBlur}
-                          value={value}
+                          value={value ?? ''}
                           name={name}
                           inputRef={ref}
                           className="form-input"
                           id="priceCoinOthers"
                           label="Price"
-                          placeholder={`E.g. 1`}
+                          placeholder="E.g. 1000"
                           error={!!errors.priceCoinOthers}
                           helperText={errors.priceCoinOthers?.message}
                           variant="standard"
+                          inputProps={{ inputMode: 'decimal', autoComplete: 'off' }}
                           InputProps={{
-                            endAdornment: 'USD'
+                            endAdornment: <InputAdornment position="end">USD</InputAdornment>
                           }}
                         />
                       </FormControl>
@@ -1335,7 +1243,7 @@ const CreateOfferModal: React.FC<CreateOfferModalProps> = props => {
         {showMarginComponent() && <MarginComponent />}
 
         {/* Price fields for goods and services */}
-        {offerCategory === 'GOODS_SERVICES' && (
+        {isGoodService && (
           <>
             <Grid item xs={12}>
               <Typography variant="body2" className="label">
@@ -1354,42 +1262,33 @@ const CreateOfferModal: React.FC<CreateOfferModalProps> = props => {
                   }
                 }}
                 render={({ field: { onChange, onBlur, value, name, ref } }) => (
-                  <FormControl style={{ width: '35%' }}>
-                    <NumericFormat
-                      allowLeadingZeros={false}
-                      allowNegative={false}
-                      thousandSeparator={true}
-                      decimalScale={8}
-                      customInput={TextField}
-                      onChange={onChange}
+                  <FormControl fullWidth>
+                    <TextField
+                      onChange={event => onChange(sanitizeAmountDraft(event.target.value))}
                       onBlur={onBlur}
-                      value={value}
+                      value={value ?? ''}
                       name={name}
                       inputRef={ref}
                       className="form-input"
                       id="priceGoodsServices"
-                      placeholder={`E.g. 1`}
+                      placeholder="E.g. 1000000"
                       error={!!errors.priceGoodsServices}
                       helperText={errors.priceGoodsServices?.message}
                       variant="standard"
+                      inputProps={{ inputMode: 'decimal', autoComplete: 'off' }}
                       InputProps={{
                         endAdornment: (
                           <InputAdornment position="end">
                             <Select
-                              value={
-                                tickerPriceGoodsServicesValue &&
-                                availablePriceTickers.some(t => t.name === tickerPriceGoodsServicesValue)
-                                  ? tickerPriceGoodsServicesValue
-                                  : availablePriceTickers[0]?.name ?? DEFAULT_TICKER_GOODS_SERVICES
-                              }
+                              value={tickerPriceGoodsServices ?? DEFAULT_TICKER_GOODS_SERVICES}
                               onChange={event => {
                                 setValue('tickerPriceGoodsServices', event.target.value);
                               }}
                               variant="standard"
                               disableUnderline
-                              disabled={isEdit || availablePriceTickers.length === 1}
+                              disabled={isEdit}
                             >
-                              {availablePriceTickers.map(item => (
+                              {LIST_TICKER_GOODS_SERVICES.map(item => (
                                 <MenuItem key={item.id} value={item.name}>
                                   {item.name}
                                 </MenuItem>
@@ -1546,26 +1445,26 @@ const CreateOfferModal: React.FC<CreateOfferModalProps> = props => {
                 }
               }}
               render={({ field: { onChange, onBlur, value, name, ref } }) => (
-                <FormControl style={{ width: '35%' }}>
-                  <NumericFormat
-                    allowLeadingZeros={false}
-                    allowNegative={false}
-                    thousandSeparator={true}
-                    decimalScale={8}
-                    customInput={TextField}
-                    onChange={onChange}
+                <FormControl fullWidth>
+                  <TextField
+                    onChange={event => onChange(sanitizeAmountDraft(event.target.value))}
                     onBlur={onBlur}
-                    value={value}
+                    value={value ?? ''}
                     name={name}
                     inputRef={ref}
                     className="form-input"
                     id={isGoodService ? 'priceGoodsServices' : 'priceCoinOthers'}
-                    placeholder={`E.g. 1`}
+                    placeholder="E.g. 1000000"
                     error={!!(isGoodService ? errors.priceGoodsServices : errors.priceCoinOthers)}
                     helperText={isGoodService ? errors.priceGoodsServices?.message : errors.priceCoinOthers?.message}
                     variant="standard"
+                    inputProps={{ inputMode: 'decimal', autoComplete: 'off' }}
                     InputProps={{
-                      endAdornment: 'USD'
+                      endAdornment: (
+                        <InputAdornment position="end">
+                          {isGoodService ? offer?.tickerPriceGoodsServices : 'USD'}
+                        </InputAdornment>
+                      )
                     }}
                   />
                 </FormControl>
@@ -1578,13 +1477,10 @@ const CreateOfferModal: React.FC<CreateOfferModalProps> = props => {
           <Grid item xs={12}>
             <Typography variant="body1">
               <span className="prefix">Price: </span>{' '}
-              {isGoodService ? getValues('priceGoodsServices') : getValues('priceCoinOthers')}{' '}
               {isGoodService
-                ? tickerPriceGoodsServicesValue &&
-                  availablePriceTickers.some(t => t.name === tickerPriceGoodsServicesValue)
-                  ? tickerPriceGoodsServicesValue
-                  : availablePriceTickers[0]?.name || DEFAULT_TICKER_GOODS_SERVICES
-                : 'USD'}
+                ? formatPriceByType(getValues('priceGoodsServices'), tickerPriceGoodsServices)
+                : getValues('priceCoinOthers')}{' '}
+              {isGoodService ? tickerPriceGoodsServices : 'USD'}
             </Typography>
           </Grid>
         );
@@ -1596,7 +1492,13 @@ const CreateOfferModal: React.FC<CreateOfferModalProps> = props => {
         <Grid container spacing={2}>
           <Grid item xs={12}>
             <Typography fontStyle={'italic'} className="heading" variant="body1">
-              {isBuyOffer ? '*You are buying XEC' : '*You are selling XEC'}
+              {isGoodService
+                ? isBuyOffer
+                  ? '*You are buying goods or services'
+                  : '*You are selling goods or services'
+                : isBuyOffer
+                  ? '*You are buying XEC'
+                  : '*You are selling XEC'}
             </Typography>
           </Grid>
 
@@ -1649,9 +1551,7 @@ const CreateOfferModal: React.FC<CreateOfferModalProps> = props => {
                 <Typography>Payment currency</Typography>
                 <Button variant="outlined" color="warning">
                   <Typography>
-                    {isGoodService
-                      ? getValues('tickerPriceGoodsServices') || DEFAULT_TICKER_GOODS_SERVICES
-                      : coinCurrency}
+                    {isGoodService ? tickerPriceGoodsServices || DEFAULT_TICKER_GOODS_SERVICES : coinCurrency}
                   </Typography>
                 </Button>
               </div>

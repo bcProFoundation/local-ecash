@@ -1,9 +1,11 @@
 'use client';
 
 import FiatRateErrorBanner from '@/src/components/Common/FiatRateErrorBanner';
-import ShoppingHeader from '@/src/components/Header/ShoppingHeader';
+import ShoppingFilterComponent from '@/src/components/FilterOffer/ShoppingFilterComponent';
+import Header from '@/src/components/Header/Header';
 import OfferItem from '@/src/components/OfferItem/OfferItem';
-import { FilterCurrencyType } from '@/src/store/type/types';
+import { ShoppingFilterConfig } from '@/src/shared/models/shoppingFilterConfig';
+import { OFFER_CATEGORY } from '@/src/store/goodsServices';
 import { PAYMENT_METHOD } from '@bcpros/lixi-models';
 import {
   OfferOrderField,
@@ -97,11 +99,14 @@ export default function Shopping() {
     refetchOnMountOrArgChange: true
   });
 
-  // Fixed filter config for shopping: all Goods & Services offers (both buy and sell)
+  // Goods listings of both sides. Sell offers are merchant listings (taker buys).
+  // Buy offers are requests (taker sells and escrows collateral).
   const [shoppingFilterConfig, setShoppingFilterConfig] = useState({
-    // Show both buy and sell offers (null = show all)
-    isBuyOffer: null,
+    isBuyOffer: null as boolean | null,
+    // Method 5 keeps the published query hook from skipping. The API treats this,
+    // together with offerCategory, as every goods listing (bank, cash, app, crypto, and legacy method 5).
     paymentMethodIds: [PAYMENT_METHOD.GOODS_SERVICES],
+    offerCategory: OFFER_CATEGORY.GOODS_SERVICES,
     tickerPriceGoodsServices: null, // NEW: Backend filter for G&S currency
     fiatCurrency: null,
     coin: null,
@@ -152,10 +157,10 @@ export default function Shopping() {
     dispatch(openModal('SortOfferModal', {}));
   };
 
-  const handleCurrencyChange = (currency: FilterCurrencyType) => {
+  const handleConfigChange = (config: ShoppingFilterConfig) => {
     setShoppingFilterConfig(prev => ({
       ...prev,
-      tickerPriceGoodsServices: currency.value || null
+      ...config
     }));
   };
 
@@ -175,16 +180,16 @@ export default function Shopping() {
           </StyledBadge>
         </Slide>
         <ShoppingPage>
-          <ShoppingHeader
-            selectedCurrency={shoppingFilterConfig.tickerPriceGoodsServices}
-            onCurrencyChange={handleCurrencyChange}
-          />
+          <Header />
+
+          <ShoppingFilterComponent filterConfig={shoppingFilterConfig} setFilterConfig={handleConfigChange} />
 
           {/* Show fiat rate error banner if service is down */}
           <FiatRateErrorBanner fiatData={fiatData} fiatRateError={fiatRateError} isLoading={isFiatRateLoading} />
 
           <Section>
             <Typography className="title-offer" variant="body1" component="div">
+              <span>Offers</span>
               {isShowSortIcon && (
                 <SortIcon
                   style={{ cursor: 'pointer', color: `${isSorted ? '#0076C4' : ''}` }}
